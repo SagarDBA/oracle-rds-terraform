@@ -1,0 +1,200 @@
+# =============================================================================
+# terraform-plan.yml
+# Triggers on Pull Requests to main.
+# Runs terraform init → validate → plan and posts the plan output as a
+# collapsible comment on the PR so reviewers see exactly what will change.
+# =============================================================================
+
+name: "Terraform Plan"
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "environments/**"
+      - "modules/**"
+      - ".github/workflows/terraform-plan.yml"
+
+permissions:
+  id-token:       write   # Required for OIDC authentication with AWS
+  contents:       read
+  pull-requests:  write   # Required to post plan output as a PR comment
+
+concurrency:
+  group: terraform-plan-${{ github.ref }}
+  cancel-in-progress: true   # Cancel stale plan runs when new commits arrive
+
+env:
+  TF_VERSION: "1.7.5"
+
+jobs:
+  detect-environment:
+    name: "Detect Changed Environment"
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.detect.outputs.environment }}
+      env_dir:     ${{ steps.detect.outputs.env_dir }}
+
+    steps:
+      - name: "Checkout"
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: "Detect which environment changed"
+        id: detect
+        run: |
+          CHANGED=$(git diff --name-only origin/main...HEAD | grep "^environments/" | head -1)
+          if [ -z "$CHANGED" ]; then
+            echo "No environment files changed."
+            echo "environment=none" >> $GITHUB_OUTPUT
+            echo "env_dir=none" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          # Extract environment name: environments/dev/... → dev
+          ENV=$(echo "$CHANGED" | cut -d/ -f2)
+          echo "environment=${ENV}" >> $GITHUB_OUTPUT
+          echo "env_dir=environments/${ENV}" >> $GITHUB_OUTPUT
+          echo "Detected environment: ${ENV}"
+
+  terraform-plan:
+    name: "Plan — ${{ needs.detect-environment.outputs.environment }}"
+    runs-on: ubuntu-latest
+    needs: detect-environment
+    if: needs.detect-environment.outputs.environment != 'none'
+
+    defaults:
+      run:
+        working-directory: ${{ needs.detect-environment.outputs.env_dir }}
+
+    steps:
+      - name: "Checkout"
+        uses: actions/checkout@v4
+
+      - name: "Setup Terraform ${{ env.TF_VERSION }}"
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      # ── OIDC Auth ─────────────────────────────────────────────────────────
+      - name: "Configure AWS credentials (OIDC)"
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume:    ${{ secrets.AWS_ROLE_ARN }}
+          aws-region:        ${{ secrets.AWS_REGION }}
+          role-session-name: "github-tf-plan-${{ needs.detect-environment.outputs.environment }}"
+
+      - name: "Verify AWS identity"
+        run: aws sts get-caller-identity
+
+      # ── Terraform Init ────────────────────────────────────────────────────
+      - name: "Terraform Init"
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="key=oracle-rds/${{ needs.detect-environment.outputs.environment }}/terraform.tfstate" \
+            -backend-config="region=${{ secrets.AWS_REGION }}" \
+            -backend-config="encrypt=true" \
+            -input=false
+
+      # ── Format Check ──────────────────────────────────────────────────────
+      - name: "Terraform Format Check"
+        run: terraform fmt -check -recursive
+
+      # ── Validate ──────────────────────────────────────────────────────────
+      - name: "Terraform Validate"
+        run: terraform validate
+
+      # ── Plan ──────────────────────────────────────────────────────────────
+      - name: "Terraform Plan"
+        id: plan
+        env:
+          TF_VAR_db_password: ${{ secrets.TF_VAR_DB_PASSWORD }}
+          TF_VAR_db_username: ${{ secrets.TF_VAR_DB_USERNAME }}
+        run: |
+          set +e
+          terraform plan \
+            -input=false \
+            -no-color \
+            -detailed-exitcode \
+            -out=tfplan 2>&1 | tee plan-output.txt
+
+          PLAN_EXIT=${PIPESTATUS[0]}
+          echo "exitcode=${PLAN_EXIT}" >> $GITHUB_OUTPUT
+
+          if [ $PLAN_EXIT -eq 1 ]; then
+            echo "::error::Terraform plan failed"
+            exit 1
+          fi
+          exit 0
+
+      # ── Post PR Comment ───────────────────────────────────────────────────
+      - name: "Post Plan to PR"
+        uses: actions/github-script@v7
+        if: always()
+        with:
+          script: |
+            const fs = require('fs');
+            const planOutput = fs.readFileSync(
+              '${{ needs.detect-environment.outputs.env_dir }}/plan-output.txt',
+              'utf8'
+            );
+            const exitCode = '${{ steps.plan.outputs.exitcode }}';
+            const env = '${{ needs.detect-environment.outputs.environment }}';
+
+            let header;
+            if (exitCode === '0')      header = `✅ No changes — \`${env}\` is up to date`;
+            else if (exitCode === '2') header = `📋 Terraform Plan — \`${env}\` has changes`;
+            else                       header = `❌ Terraform Plan failed for \`${env}\``;
+
+            const body = `### ${header}
+
+            **Environment:** \`${env}\`
+            **Triggered by:** @${{ github.actor }}
+            **Commit:** \`${{ github.sha }}\`
+
+            <details><summary>📄 Full Plan Output (click to expand)</summary>
+
+            \`\`\`hcl
+            ${planOutput.slice(0, 60000)}
+            \`\`\`
+
+            </details>
+
+            > Review the plan above. Merge this PR to apply.`;
+
+            // Delete previous plan comments to keep PR clean
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo:  context.repo.repo,
+              issue_number: context.issue.number
+            });
+            for (const c of comments) {
+              if (c.user.type === 'Bot' && c.body.includes('Terraform Plan')) {
+                await github.rest.issues.deleteComment({
+                  owner: context.repo.owner,
+                  repo:  context.repo.repo,
+                  comment_id: c.id
+                });
+              }
+            }
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo:  context.repo.repo,
+              issue_number: context.issue.number,
+              body
+            });
+
+      # ── Upload Plan Artifact ──────────────────────────────────────────────
+      - name: "Upload Plan Artifact"
+        if: steps.plan.outputs.exitcode == '2'
+        uses: actions/upload-artifact@v4
+        with:
+          name: "tfplan-${{ needs.detect-environment.outputs.environment }}-${{ github.sha }}"
+          path: |
+            ${{ needs.detect-environment.outputs.env_dir }}/tfplan
+            ${{ needs.detect-environment.outputs.env_dir }}/plan-output.txt
+          retention-days: 5

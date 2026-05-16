@@ -1,0 +1,41 @@
+# Terraform state — never commit
+*.tfstate
+*.tfstate.*
+*.tfstate.backup
+
+# Terraform plan files
+tfplan
+*.tfplan
+
+# Terraform working directory — generated on init
+.terraform/
+.terraform.lock.hcl
+
+# Sensitive variable files — use GitHub Secrets instead
+*.tfvars.local
+secrets.tfvars
+*.secret.tfvars
+
+# Crash logs
+crash.log
+crash.*.log
+
+# Override files
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Generated output files
+tf-outputs.json
+plan-output.txt
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+
+# Editor artifacts
+.vscode/
+.idea/
+*.swp
+*.swo
