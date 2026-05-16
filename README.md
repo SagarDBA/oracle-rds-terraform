@@ -349,7 +349,7 @@ terraform apply -auto-approve
 
 ## Author
 
-**Sagar V Thosar** — Senior Oracle DBA & Cloud Database Architect  
+**Sagar V Thosar** — Lead Database Architect & Automation Engineer
 13 years of experience in database architecture, automation, and cloud infrastructure.
 
 ---
